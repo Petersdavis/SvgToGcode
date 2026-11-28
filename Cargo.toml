@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/falcon-cam",
+    "crates/falcon-cli",
+    "crates/falcon-studio",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/PadLex/SvgToGcode"
+
+[workspace.dependencies]
+thiserror = "1"
+
