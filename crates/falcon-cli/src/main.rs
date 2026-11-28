@@ -60,7 +60,12 @@ fn usage() -> String {
 
 fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     let mut iter = raw.into_iter();
-    let input = iter.next().ok_or_else(|| usage())?;
+    let input = iter.next().ok_or_else(usage)?;
+
+    // `--help` / `-h` may appear before the positional input path.
+    if input == "--help" || input == "-h" {
+        return Err(usage());
+    }
 
     let mut output = None;
     let mut passes = 1usize;

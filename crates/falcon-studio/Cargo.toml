@@ -6,4 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-
+falcon-cam = { path = "../falcon-cam" }
+iced = { version = "0.14", features = ["canvas"] }
+rfd = "0.18"

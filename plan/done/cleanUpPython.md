@@ -1,6 +1,6 @@
 ## Clean up legacy Python code and tests
 
-Status: **in progress**
+Status: **done**
 
 ### Goal
 
@@ -52,6 +52,7 @@ Python packaging metadata — to delete:
 - `Cargo.toml`, `Cargo.lock`
 - `README.md` (rewritten to describe the Rust implementation)
 - `AGENTS.md`, `CONTRIBUTING.md`, `LICENSE`, `.gitignore`, `.gitattributes`
+- `example/hello_world.svg` — retained as a test fixture and README example
 - `plan/` documents
 
 ### Steps
@@ -64,9 +65,33 @@ Python packaging metadata — to delete:
 6. Verify the Rust workspace still builds and tests pass.
 7. Move this document to `plan/done/`.
 
+### Outcome
+
+All steps completed.
+
+- Deleted `svg_to_gcode/`, `testing/`, `setup.py`, `requirements.txt`,
+  `svg_to_gcode.egg-info/`, and the stale `.venv/`.
+- `find . -name '*.py'` (excluding `target/`) returns **0** files.
+- `grep -rn "svg_to_gcode"` finds only Rust doc-comment provenance headers
+  (`//! ... ported from svg_to_gcode/...`) and historical `plan/` documents.
+- `README.md` rewritten for Rust, including a verified quick-start that compiles
+  `example/hello_world.svg` via `cargo run -p falcon-cli --`.
+- `.gitignore` trimmed to Rust/Cargo, `/out/`, editors/OS, plus a small
+  `/.venv/` + `__pycache__/` guard so a local virtualenv never shows up.
+- New integration suite `crates/falcon-cam/tests/example_svgs.rs` (7 tests)
+  exercises the real pipeline over `example/hello_world.svg`.
+- `cargo test --workspace`: **119 tests pass** (103 unit + 7 example-SVG +
+  2 scaffold + 7 CLI). `cargo clippy --workspace --all-targets`: clean.
+
 ### Notes
 
 - `plan/done/python-api-map.md` and `plan/stopped/python-vs-rust-differential-testing.md`
   reference the deleted Python files. They are historical records; leave them as
   written but note in this doc that their links are now dead.
-- The `.venv/` is git-ignored; it can be removed manually but is not part of the repo.
+- The original `testing/examples/*.svg` fixtures were deleted with the `testing/`
+  tree and were never git-tracked, so they are unrecoverable. `example/hello_world.svg`
+  was re-added by hand and is now the canonical fixture.
+- Two behavioural gaps found during differential testing remain open and are
+  recorded in `plan/stopped/python-vs-rust-differential-testing.md`: the missing
+  `Line` fast-path in `line_segment_approximation`, and 1-ULP drift in the
+  elliptical-arc math.

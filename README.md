@@ -21,7 +21,7 @@ The workspace is split into three crates:
 |---|---|
 | `falcon-cam` | Core library: geometry, SVG parsing, and the G-code compiler. |
 | `falcon-cli` | Command-line front-end (`falcon-cli`) over `falcon-cam`. |
-| `falcon-studio` | Placeholder for a future GUI/studio front-end. |
+| `falcon-studio` | Desktop GUI (`falcon-studio`) for laying out SVGs on a laser bed. |
 
 Inside `falcon-cam` the modules mirror the original Python package:
 
@@ -31,6 +31,8 @@ Inside `falcon-cam` the modules mirror the original Python package:
 * `compiler` — transforms geometric curves into G-code, including the machine
   `interfaces` (`Gcode`, `FanControlledGcode`).
 * `formulas` — shared mathematical helpers.
+* `studio` — headless document model for the GUI: bed, placed SVGs, bounding
+  boxes and overlap detection. Unit tested without a display server.
 
 ## Building
 
@@ -44,6 +46,47 @@ cargo test
 The CLI binary is produced at `target/release/falcon-cli`.
 
 ## Command-line usage
+
+### Quick start with the bundled example
+
+The repository ships [`example/hello_world.svg`](example/hello_world.svg). Build
+and run it end to end:
+
+```bash
+# 1. Build the workspace (a debug build is enough for trying it out)
+cargo build
+
+# 2. Compile the example SVG and print the G-code to stdout
+cargo run -p falcon-cli -- example/hello_world.svg \
+    --movement-speed 300 \
+    --maximum-laser-power 255
+
+# 3. Or write the G-code to a file with the full set of settings
+cargo run -p falcon-cli -- example/hello_world.svg \
+    --output out/hello_world.gcode \
+    --movement-speed 300 \
+    --maximum-laser-power 255 \
+    --laser-power 1 \
+    --pass-depth 2 \
+    --passes 2
+```
+
+`--movement-speed` and `--maximum-laser-power` are mandatory; the compiler
+rejects settings without them.
+
+After `cargo build --release` you can invoke the binary directly instead of
+going through `cargo run`:
+
+```bash
+./target/release/falcon-cli example/hello_world.svg \
+    --output out/hello_world.gcode \
+    --movement-speed 300 \
+    --maximum-laser-power 255
+```
+
+`out/` is git-ignored, so generated G-code never lands in version control.
+
+### General form
 
 ```bash
 # Compile an SVG to G-code on stdout
@@ -61,6 +104,33 @@ falcon-cli drawing.svg --output drawing.gcode \
 Run `falcon-cli --help` for the full list of flags (`--unit`,
 `--distance-mode`, `--laser-mode`, `--dwell-time`, `--fan`, `--no-rapid-move`,
 `--x-axis-maximum-travel`, `--y-axis-maximum-travel`, …).
+
+## Studio (desktop GUI)
+
+`falcon-studio` is an [iced](https://iced.rs) desktop application for laying
+SVGs out on a laser bed before compiling them.
+
+```bash
+cargo run -p falcon-studio
+```
+
+The window shows a 400 × 400 mm bed on the right and a document list on the
+left. From there you can:
+
+* **Load SVGs** — the *Load SVG…* button opens a native file picker (multi-select).
+  Each SVG is parsed and centred on the bed.
+* **Position SVGs** — click a document on the bed and drag it. The bounding box
+  follows the cursor and the sidebar reports the live position.
+* **Delete SVGs** — the *Delete* button on each sidebar row removes it.
+* **Centre SVGs** — the *Centre* button snaps a document back to the bed centre.
+* **Check for overlapping paths** — every pair of documents whose bounding boxes
+  intersect is listed under *overlapping pair(s)*, and the offending documents
+  are flagged in the list and drawn with a red outline. Documents that fall
+  outside the bed are flagged *off bed* and drawn in red as well.
+
+The GUI is a thin shell: all placement, bounding-box and overlap logic lives in
+[`falcon_cam::studio`](crates/falcon-cam/src/studio/mod.rs) and is covered by
+unit tests that run headlessly (`cargo test -p falcon-cam studio`).
 
 ## Library usage
 

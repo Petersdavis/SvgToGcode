@@ -3,35 +3,13 @@
 **/*.rs.bk
 *.pdb
 
-# --- Python ---
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-dist/
-*.egg-info/
-svg_to_gcode.egg-info/
-.eggs/
-
-# --- Virtual environments ---
-.venv/
-venv/
-env/
-ENV/
-
-# --- Test / coverage artifacts ---
-.pytest_cache/
-.coverage
-.coverage.*
-htmlcov/
-.tox/
-.mypy_cache/
-.ruff_cache/
-
-# --- Generated G-code output (differential test harness) ---
+# --- Generated G-code output ---
 /out/
+
+# --- Local Python virtualenv (legacy, not part of the build) ---
+/.venv/
+__pycache__/
+*.pyc
 
 # --- Editors / OS ---
 .idea/
