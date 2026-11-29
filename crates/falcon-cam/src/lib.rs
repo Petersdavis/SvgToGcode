@@ -24,7 +24,7 @@ pub mod svg_parser;
 
 pub use compiler::{compile_curves, compile_svg, Compiler, Gcode, Interface, Settings};
 pub use error::{CompileError, CompileResult};
-pub use studio::{Bed, Bounds, Overlap, PlacedSvg};
+pub use studio::{Bed, Bounds, DeviceConfig, Overlap, PlacedSvg};
 
 /// Numerical tolerances, ported from `svg_to_gcode.TOLERANCES`.
 ///

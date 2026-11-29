@@ -17,18 +17,46 @@
 use std::path::PathBuf;
 
 use falcon_cam::geometry::Curve;
-use falcon_cam::studio::{documents_off_bed, overlapping_pairs, Bed, Bounds, PlacedSvg};
+use falcon_cam::studio::{documents_off_bed, overlapping_pairs, Bed, Bounds, DeviceConfig, PlacedSvg};
 use falcon_cam::geometry::Vector;
 
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::rule::horizontal as horizontal_rule;
-use iced::widget::{button, column, container, row, scrollable, text, Space};
+use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
 use iced::{
     mouse, Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Task, Theme,
 };
 
 /// Margin, in screen pixels, drawn around the bed inside the canvas.
 const CANVAS_MARGIN: f32 = 24.0;
+
+/// Smallest allowed zoom multiplier (relative to the fit-to-viewport scale).
+const MIN_ZOOM: f32 = 0.2;
+/// Largest allowed zoom multiplier.
+const MAX_ZOOM: f32 = 20.0;
+/// Multiplicative step applied by the zoom buttons.
+const ZOOM_STEP: f32 = 1.25;
+
+/// Path to the persisted device configuration.
+///
+/// Uses `$XDG_CONFIG_HOME/falcon-studio/device.json`, falling back to
+/// `$HOME/.config/falcon-studio/device.json`.
+fn config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("falcon-studio").join("device.json")
+}
+
+/// The two sidebar tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// Document list and diagnostics.
+    Layout,
+    /// Device-level configuration.
+    Settings,
+}
 
 /// The application state.
 struct Studio {
@@ -42,18 +70,49 @@ struct Studio {
     /// Document offset at the start of the current drag.
     drag_start_offset: Option<Vector>,
     status: String,
+    /// Which sidebar tab is showing.
+    tab: Tab,
+    /// The applied device configuration.
+    config: DeviceConfig,
+    /// Editable bed width, as typed by the operator.
+    bed_width_input: String,
+    /// Editable bed height, as typed by the operator.
+    bed_height_input: String,
+    /// Editable G-code header, as typed by the operator.
+    header_input: String,
+    /// Editable G-code footer, as typed by the operator.
+    footer_input: String,
+    /// Zoom multiplier relative to the fit-to-viewport scale.
+    zoom: f32,
+    /// Screen-space pan offset in pixels.
+    pan: Vector,
+    /// Screen position where the current pan drag began.
+    pan_drag_origin: Option<Point>,
+    /// Pan offset at the start of the current pan drag.
+    pan_drag_start: Option<Vector>,
 }
 
 impl Default for Studio {
     fn default() -> Self {
+        let config = DeviceConfig::load_or_default(&config_path());
         Self {
-            bed: Bed::default(),
+            bed: config.bed(),
             documents: Vec::new(),
             selected: None,
             dragging: None,
             drag_origin: None,
             drag_start_offset: None,
             status: "Load an SVG to begin.".to_owned(),
+            tab: Tab::Layout,
+            bed_width_input: format!("{:.0}", config.bed_width),
+            bed_height_input: format!("{:.0}", config.bed_height),
+            header_input: config.header.clone(),
+            footer_input: config.footer.clone(),
+            config,
+            zoom: 1.0,
+            pan: Vector::zero(),
+            pan_drag_origin: None,
+            pan_drag_start: None,
         }
     }
 }
@@ -72,6 +131,26 @@ enum Message {
     Center(usize),
     /// A canvas interaction happened.
     Canvas(CanvasMessage),
+    /// Switch the sidebar tab.
+    SelectTab(Tab),
+    /// The bed width field changed.
+    BedWidthChanged(String),
+    /// The bed height field changed.
+    BedHeightChanged(String),
+    /// The header field changed.
+    HeaderChanged(String),
+    /// The footer field changed.
+    FooterChanged(String),
+    /// Apply the edited configuration.
+    ApplyConfig,
+    /// Restore the configuration to its defaults.
+    ResetConfig,
+    /// Zoom the view in by one step.
+    ZoomIn,
+    /// Zoom the view out by one step.
+    ZoomOut,
+    /// Reset zoom and pan to the fit-to-viewport view.
+    ResetView,
 }
 
 /// Messages produced by the bed canvas.
@@ -83,6 +162,15 @@ enum CanvasMessage {
     Pressed(Vector),
     /// The primary button was released.
     Released,
+    /// The scroll wheel moved by this many lines (positive = zoom in) at this
+    /// screen position, which is kept fixed while zooming.
+    Scrolled(f32, Point),
+    /// A pan drag started at this screen position.
+    PanStarted(Point),
+    /// A pan drag moved to this screen position.
+    PanMoved(Point),
+    /// A pan drag ended.
+    PanEnded,
 }
 
 fn main() -> iced::Result {
@@ -126,6 +214,127 @@ impl Studio {
                 self.handle_canvas(canvas_message);
                 Task::none()
             }
+            Message::SelectTab(tab) => {
+                self.tab = tab;
+                Task::none()
+            }
+            Message::BedWidthChanged(value) => {
+                self.bed_width_input = value;
+                Task::none()
+            }
+            Message::BedHeightChanged(value) => {
+                self.bed_height_input = value;
+                Task::none()
+            }
+            Message::HeaderChanged(value) => {
+                self.header_input = value;
+                Task::none()
+            }
+            Message::FooterChanged(value) => {
+                self.footer_input = value;
+                Task::none()
+            }
+            Message::ApplyConfig => {
+                self.apply_config();
+                Task::none()
+            }
+            Message::ResetConfig => {
+                self.config = DeviceConfig::default();
+                self.bed = self.config.bed();
+                self.sync_config_inputs();
+                self.persist_config();
+                self.status = "Configuration reset to defaults.".to_owned();
+                Task::none()
+            }
+            Message::ZoomIn => {
+                self.zoom_by(ZOOM_STEP, None);
+                Task::none()
+            }
+            Message::ZoomOut => {
+                self.zoom_by(1.0 / ZOOM_STEP, None);
+                Task::none()
+            }
+            Message::ResetView => {
+                self.zoom = 1.0;
+                self.pan = Vector::zero();
+                self.status = "View reset.".to_owned();
+                Task::none()
+            }
+        }
+    }
+
+    /// Multiply the zoom by `factor`, clamped to the allowed range.
+    ///
+    /// When `anchor` (a screen position) is supplied, the pan offset is
+    /// adjusted so the point under the cursor stays put; otherwise the zoom is
+    /// anchored on the viewport centre.
+    fn zoom_by(&mut self, factor: f32, anchor: Option<Point>) {
+        let previous = self.zoom;
+        let next = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (next - previous).abs() < f32::EPSILON {
+            return;
+        }
+
+        if let Some(anchor) = anchor {
+            // The view scales about the viewport centre, so the anchor's
+            // offset from that centre grows by the zoom ratio. Compensate with
+            // pan so the anchor's screen position is unchanged.
+            let ratio = next / previous;
+            self.pan = Vector::new(
+                anchor.x as f64 + (self.pan.x - anchor.x as f64) * ratio as f64,
+                anchor.y as f64 + (self.pan.y - anchor.y as f64) * ratio as f64,
+            );
+        }
+
+        self.zoom = next;
+        self.status = format!("Zoom: {:.0}%", self.zoom * 100.0);
+    }
+
+    /// Copy the applied configuration back into the editable fields.
+    fn sync_config_inputs(&mut self) {
+        self.bed_width_input = format!("{:.0}", self.config.bed_width);
+        self.bed_height_input = format!("{:.0}", self.config.bed_height);
+        self.header_input = self.config.header.clone();
+        self.footer_input = self.config.footer.clone();
+    }
+
+    /// Validate and apply the edited configuration.
+    ///
+    /// The bed size is only changed when both dimensions parse to positive
+    /// numbers; the header and footer are always taken from the fields.
+    fn apply_config(&mut self) {
+        let width = self.bed_width_input.trim().parse::<f64>();
+        let height = self.bed_height_input.trim().parse::<f64>();
+
+        let (Ok(width), Ok(height)) = (width, height) else {
+            self.status = "Bed size must be two positive numbers.".to_owned();
+            return;
+        };
+
+        if !self.config.set_bed_size(width, height) {
+            self.status = "Bed size must be two positive numbers.".to_owned();
+            return;
+        }
+
+        self.config.header = self.header_input.clone();
+        self.config.footer = self.footer_input.clone();
+        self.bed = self.config.bed();
+
+        self.persist_config();
+
+        let header_count = self.config.header_lines().len();
+        let footer_count = self.config.footer_lines().len();
+        self.status = format!(
+            "Applied: bed {:.0} × {:.0} mm, {} header / {} footer line(s).",
+            self.config.bed_width, self.config.bed_height, header_count, footer_count
+        );
+    }
+
+    /// Write the current configuration to disk, reporting failures in the
+    /// status line.
+    fn persist_config(&mut self) {
+        if let Err(error) = self.config.save(&config_path()) {
+            self.status = format!("Could not save configuration: {error}");
         }
     }
 
@@ -174,6 +383,28 @@ impl Studio {
                 }
                 self.drag_origin = None;
                 self.drag_start_offset = None;
+            }
+            CanvasMessage::Scrolled(lines, anchor) => {
+                // Each wheel line is a fixed multiplicative step.
+                let factor = ZOOM_STEP.powf(lines);
+                self.zoom_by(factor, Some(anchor));
+            }
+            CanvasMessage::PanStarted(position) => {
+                self.pan_drag_origin = Some(position);
+                self.pan_drag_start = Some(self.pan);
+            }
+            CanvasMessage::PanMoved(position) => {
+                if let (Some(origin), Some(start)) = (self.pan_drag_origin, self.pan_drag_start) {
+                    let delta = Vector::new(
+                        (position.x - origin.x) as f64,
+                        (position.y - origin.y) as f64,
+                    );
+                    self.pan = start + delta;
+                }
+            }
+            CanvasMessage::PanEnded => {
+                self.pan_drag_origin = None;
+                self.pan_drag_start = None;
             }
         }
     }
@@ -229,6 +460,35 @@ impl Studio {
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
+        let tabs = row![
+            button("Layout")
+                .on_press(Message::SelectTab(Tab::Layout))
+                .width(Length::Fill),
+            button("Settings")
+                .on_press(Message::SelectTab(Tab::Settings))
+                .width(Length::Fill),
+        ]
+        .spacing(4);
+
+        let body = match self.tab {
+            Tab::Layout => self.view_layout_tab(),
+            Tab::Settings => self.view_settings_tab(),
+        };
+
+        column![
+            tabs,
+            Space::new().height(8),
+            horizontal_rule(1),
+            Space::new().height(8),
+            body,
+        ]
+        .spacing(2)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_layout_tab(&self) -> Element<'_, Message> {
         let overlaps = overlapping_pairs(&self.documents);
         let off_bed = documents_off_bed(&self.documents, &self.bed);
 
@@ -240,6 +500,28 @@ impl Studio {
             ))
             .size(14)
             .into(),
+        );
+        items.push(Space::new().height(8).into());
+        items.push(
+            row![
+                button("Zoom −")
+                    .on_press(Message::ZoomOut)
+                    .width(Length::Fill),
+                button("Reset view")
+                    .on_press(Message::ResetView)
+                    .width(Length::Fill),
+                button("Zoom +")
+                    .on_press(Message::ZoomIn)
+                    .width(Length::Fill),
+            ]
+            .spacing(4)
+            .into(),
+        );
+        items.push(Space::new().height(4).into());
+        items.push(
+            text(format!("Zoom: {:.0}%", self.zoom * 100.0))
+                .size(12)
+                .into(),
         );
         items.push(Space::new().height(8).into());
         items.push(
@@ -357,11 +639,65 @@ impl Studio {
             .into()
     }
 
+    fn view_settings_tab(&self) -> Element<'_, Message> {
+        let items: Vec<Element<'_, Message>> = vec![
+            text("Device").size(14).into(),
+            Space::new().height(8).into(),
+            text("Bed width (mm)").size(12).into(),
+            text_input("400", &self.bed_width_input)
+                .on_input(Message::BedWidthChanged)
+                .width(Length::Fill)
+                .into(),
+            Space::new().height(6).into(),
+            text("Bed height (mm)").size(12).into(),
+            text_input("400", &self.bed_height_input)
+                .on_input(Message::BedHeightChanged)
+                .width(Length::Fill)
+                .into(),
+            Space::new().height(12).into(),
+            horizontal_rule(1).into(),
+            Space::new().height(8).into(),
+            text("G-code header").size(12).into(),
+            text_input("; header lines…", &self.header_input)
+                .on_input(Message::HeaderChanged)
+                .width(Length::Fill)
+                .into(),
+            Space::new().height(6).into(),
+            text("G-code footer").size(12).into(),
+            text_input("; footer lines…", &self.footer_input)
+                .on_input(Message::FooterChanged)
+                .width(Length::Fill)
+                .into(),
+            Space::new().height(12).into(),
+            row![
+                button("Apply")
+                    .on_press(Message::ApplyConfig)
+                    .width(Length::Fill),
+                button("Reset")
+                    .on_press(Message::ResetConfig)
+                    .width(Length::Fill),
+            ]
+            .spacing(4)
+            .into(),
+            Space::new().height(12).into(),
+            horizontal_rule(1).into(),
+            Space::new().height(8).into(),
+            text(&self.status).size(12).into(),
+        ];
+
+        scrollable(column(items).spacing(2).width(Length::Fill))
+            .height(Length::Fill)
+            .into()
+    }
+
     fn view_canvas(&self) -> Element<'_, Message> {
         Canvas::new(BedCanvas {
             bed: self.bed,
             documents: &self.documents,
             selected: self.selected,
+            zoom: self.zoom,
+            pan: self.pan,
+            panning: self.pan_drag_origin.is_some(),
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -374,11 +710,18 @@ struct BedCanvas<'a> {
     bed: Bed,
     documents: &'a [PlacedSvg],
     selected: Option<usize>,
+    /// Zoom multiplier relative to the fit-to-viewport scale.
+    zoom: f32,
+    /// Screen-space pan offset in pixels.
+    pan: Vector,
+    /// Whether a pan drag is currently in progress.
+    panning: bool,
 }
 
 impl BedCanvas<'_> {
-    /// The screen rectangle the bed occupies, preserving aspect ratio.
-    fn bed_rect(&self, bounds: Rectangle) -> Rectangle {
+    /// The screen rectangle the bed occupies when fit to the viewport,
+    /// preserving aspect ratio and ignoring zoom/pan.
+    fn fit_rect(&self, bounds: Rectangle) -> Rectangle {
         let available_width = (bounds.width - 2.0 * CANVAS_MARGIN).max(1.0);
         let available_height = (bounds.height - 2.0 * CANVAS_MARGIN).max(1.0);
 
@@ -391,6 +734,27 @@ impl BedCanvas<'_> {
         Rectangle {
             x: bounds.x + (bounds.width - width) / 2.0,
             y: bounds.y + (bounds.height - height) / 2.0,
+            width,
+            height,
+        }
+    }
+
+    /// The screen rectangle the bed occupies after applying zoom (about the
+    /// viewport centre) and the pan offset.
+    fn bed_rect(&self, bounds: Rectangle) -> Rectangle {
+        let fit = self.fit_rect(bounds);
+        let width = fit.width * self.zoom;
+        let height = fit.height * self.zoom;
+
+        // Zoom about the viewport centre, then apply the pan offset.
+        let center_x = bounds.x + bounds.width / 2.0;
+        let center_y = bounds.y + bounds.height / 2.0;
+        let fit_center_x = fit.x + fit.width / 2.0;
+        let fit_center_y = fit.y + fit.height / 2.0;
+
+        Rectangle {
+            x: center_x + (fit_center_x - center_x) * self.zoom + self.pan.x as f32,
+            y: center_y + (fit_center_y - center_y) * self.zoom + self.pan.y as f32,
             width,
             height,
         }
@@ -443,11 +807,43 @@ impl canvas::Program<Message> for BedCanvas<'_> {
                     CanvasMessage::Released,
                 )))
             }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Middle | mouse::Button::Right,
+            )) => {
+                let position = cursor.position_in(bounds)?;
+                Some(canvas::Action::publish(Message::Canvas(
+                    CanvasMessage::PanStarted(position),
+                )))
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Middle | mouse::Button::Right,
+            )) => Some(canvas::Action::publish(Message::Canvas(
+                CanvasMessage::PanEnded,
+            ))),
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let position = cursor.position_in(bounds)?;
-                let bed_position = self.to_bed(bed_rect, position);
+                // While a pan drag is active, publish the raw screen position so
+                // the app can translate the view; otherwise report bed space.
+                let message = if self.panning {
+                    CanvasMessage::PanMoved(position)
+                } else {
+                    CanvasMessage::PointerMoved(self.to_bed(bed_rect, position))
+                };
+                Some(canvas::Action::publish(Message::Canvas(message)))
+            }
+            canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let lines = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => *y,
+                    mouse::ScrollDelta::Pixels { y, .. } => *y / 50.0,
+                };
+                // Anchor the zoom on the cursor so the point under the pointer
+                // stays fixed; fall back to the viewport centre if the cursor
+                // is outside the canvas.
+                let anchor = cursor
+                    .position_in(bounds)
+                    .unwrap_or_else(|| Point::new(bounds.width / 2.0, bounds.height / 2.0));
                 Some(canvas::Action::publish(Message::Canvas(
-                    CanvasMessage::PointerMoved(bed_position),
+                    CanvasMessage::Scrolled(lines, anchor),
                 )))
             }
             _ => None,

@@ -147,6 +147,114 @@ impl Default for Bed {
     }
 }
 
+/// Device-level configuration: the physical work area plus the G-code
+/// header/footer the operator wants wrapped around every program.
+///
+/// The header and footer are stored as raw multi-line text so the UI can bind
+/// them directly to a text editor; [`DeviceConfig::header_lines`] and
+/// [`DeviceConfig::footer_lines`] turn them into the trimmed, non-empty line
+/// lists the compiler expects.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeviceConfig {
+    /// Bed width in millimetres.
+    pub bed_width: f64,
+    /// Bed height in millimetres.
+    pub bed_height: f64,
+    /// Raw G-code emitted before the generated body.
+    pub header: String,
+    /// Raw G-code emitted after the generated body.
+    pub footer: String,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        let bed = Bed::default();
+        Self {
+            bed_width: bed.width,
+            bed_height: bed.height,
+            header: String::new(),
+            footer: String::new(),
+        }
+    }
+}
+
+impl DeviceConfig {
+    /// The configured bed as a [`Bed`].
+    pub fn bed(&self) -> Bed {
+        Bed::new(self.bed_width, self.bed_height)
+    }
+
+    /// Replace the bed dimensions, ignoring non-positive or non-finite values.
+    ///
+    /// Returns `true` when the dimensions were accepted.
+    pub fn set_bed_size(&mut self, width: f64, height: f64) -> bool {
+        if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
+            return false;
+        }
+        self.bed_width = width;
+        self.bed_height = height;
+        true
+    }
+
+    /// The header split into trimmed, non-empty lines.
+    pub fn header_lines(&self) -> Vec<String> {
+        split_lines(&self.header)
+    }
+
+    /// The footer split into trimmed, non-empty lines.
+    pub fn footer_lines(&self) -> Vec<String> {
+        split_lines(&self.footer)
+    }
+
+    /// Serialise the configuration to pretty-printed JSON.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Parse a configuration from JSON.
+    ///
+    /// Returns `None` when the text is not valid JSON or does not describe a
+    /// configuration with a usable (positive, finite) bed size.
+    pub fn from_json(text: &str) -> Option<Self> {
+        let config: Self = serde_json::from_str(text).ok()?;
+        if config.bed_width.is_finite()
+            && config.bed_width > 0.0
+            && config.bed_height.is_finite()
+            && config.bed_height > 0.0
+        {
+            Some(config)
+        } else {
+            None
+        }
+    }
+
+    /// Load a configuration from `path`, falling back to [`Self::default`] when
+    /// the file is missing or invalid.
+    pub fn load_or_default(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| Self::from_json(&text))
+            .unwrap_or_default()
+    }
+
+    /// Write the configuration to `path` as JSON, creating parent directories.
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_json())
+    }
+}
+
+/// Split raw text into trimmed, non-empty lines.
+fn split_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// An SVG document placed on the bed.
 ///
 /// `dyn Curve` is neither `Clone` nor `Debug`, so this type implements `Debug`
@@ -457,5 +565,103 @@ mod tests {
     fn malformed_svg_yields_no_document() {
         let bed = Bed::default();
         assert!(PlacedSvg::from_svg("bad", "<svg><path", &bed).is_none());
+    }
+
+    #[test]
+    fn device_config_defaults_to_the_default_bed() {
+        let config = DeviceConfig::default();
+        assert_eq!(config.bed(), Bed::default());
+        assert!(config.header.is_empty());
+        assert!(config.footer.is_empty());
+    }
+
+    #[test]
+    fn device_config_bed_reflects_dimensions() {
+        let config = DeviceConfig {
+            bed_width: 300.0,
+            bed_height: 200.0,
+            ..DeviceConfig::default()
+        };
+        assert_eq!(config.bed(), Bed::new(300.0, 200.0));
+    }
+
+    #[test]
+    fn set_bed_size_rejects_invalid_dimensions() {
+        let mut config = DeviceConfig::default();
+        assert!(!config.set_bed_size(0.0, 100.0));
+        assert!(!config.set_bed_size(100.0, -5.0));
+        assert!(!config.set_bed_size(f64::NAN, 100.0));
+        assert!(!config.set_bed_size(f64::INFINITY, 100.0));
+        // Unchanged after rejected updates.
+        assert_eq!(config.bed(), Bed::default());
+    }
+
+    #[test]
+    fn set_bed_size_accepts_positive_dimensions() {
+        let mut config = DeviceConfig::default();
+        assert!(config.set_bed_size(250.0, 150.0));
+        assert_eq!(config.bed(), Bed::new(250.0, 150.0));
+    }
+
+    #[test]
+    fn header_and_footer_lines_are_trimmed_and_filtered() {
+        let config = DeviceConfig {
+            header: "  G28\n\n  ; home  \n".to_string(),
+            footer: "M5\n   \nM2".to_string(),
+            ..DeviceConfig::default()
+        };
+        assert_eq!(config.header_lines(), vec!["G28", "; home"]);
+        assert_eq!(config.footer_lines(), vec!["M5", "M2"]);
+    }
+
+    #[test]
+    fn empty_header_and_footer_yield_no_lines() {
+        let config = DeviceConfig::default();
+        assert!(config.header_lines().is_empty());
+        assert!(config.footer_lines().is_empty());
+    }
+
+    #[test]
+    fn device_config_json_round_trips() {
+        let config = DeviceConfig {
+            bed_width: 300.0,
+            bed_height: 200.0,
+            header: "G28".to_string(),
+            footer: "M2".to_string(),
+        };
+        let json = config.to_json();
+        assert_eq!(DeviceConfig::from_json(&json), Some(config));
+    }
+
+    #[test]
+    fn from_json_rejects_invalid_input() {
+        assert!(DeviceConfig::from_json("not json").is_none());
+        // Valid JSON but a non-positive bed size.
+        let bad = r#"{"bed_width":0,"bed_height":100,"header":"","footer":""}"#;
+        assert!(DeviceConfig::from_json(bad).is_none());
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "falcon-studio-config-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("device.json");
+
+        let config = DeviceConfig {
+            bed_width: 250.0,
+            bed_height: 150.0,
+            header: "; hi".to_string(),
+            footer: "M2".to_string(),
+        };
+        config.save(&path).expect("save should succeed");
+        assert_eq!(DeviceConfig::load_or_default(&path), config);
+
+        // Missing file falls back to defaults.
+        let missing = dir.join("does-not-exist.json");
+        assert_eq!(DeviceConfig::load_or_default(&missing), DeviceConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,13 +38,22 @@ pub fn line_slope(p1: Vector, p2: Vector) -> f64 {
 
 impl Curve for Line {
     fn point(&self, t: f64) -> Vector {
-        let x = (self.end.x - self.start.x) * t + self.start.x;
-        let y = self.slope * x + self.offset;
-        Vector::new(x, y)
+        // Interpolate both coordinates directly between the endpoints.
+        //
+        // The slope/offset form (`y = slope * x + offset`) cannot represent a
+        // vertical line: `line_slope` returns the sentinel `1.0` when
+        // `start.x == end.x`, so `x` stays constant while `y` is computed from
+        // that bogus slope, collapsing the whole segment to a single point.
+        // Linear interpolation is exact for every line, vertical included.
+        Vector::new(
+            (self.end.x - self.start.x) * t + self.start.x,
+            (self.end.y - self.start.y) * t + self.start.y,
+        )
     }
 
     fn derivative(&self, _t: f64) -> Vector {
-        Vector::new(self.slope, self.slope)
+        // The tangent of a line is its direction vector, constant in `t`.
+        self.end - self.start
     }
 
     fn start(&self) -> Vector {
@@ -76,6 +85,33 @@ mod tests {
     fn vertical_line_slope_is_one() {
         let line = Line::new(Vector::new(3.0, 0.0), Vector::new(3.0, 5.0));
         assert_eq!(line.slope, 1.0);
+    }
+
+    #[test]
+    fn vertical_line_point_interpolates_y() {
+        // Regression: a vertical line must trace its full extent, not collapse
+        // to a single point because of the slope/offset sentinel.
+        let line = Line::new(Vector::new(3.0, 0.0), Vector::new(3.0, 5.0));
+        assert_eq!(line.point(0.0), Vector::new(3.0, 0.0));
+        assert_eq!(line.point(0.5), Vector::new(3.0, 2.5));
+        assert_eq!(line.point(1.0), Vector::new(3.0, 5.0));
+    }
+
+    #[test]
+    fn near_vertical_line_point_is_accurate() {
+        // A near-vertical line must interpolate both coordinates faithfully.
+        let line = Line::new(Vector::new(3.0, 0.0), Vector::new(3.001, 5.0));
+        assert_eq!(line.point(0.0), Vector::new(3.0, 0.0));
+        assert_eq!(line.point(1.0), Vector::new(3.001, 5.0));
+        let mid = line.point(0.5);
+        assert!((mid.x - 3.0005).abs() < 1e-12, "x {}", mid.x);
+        assert!((mid.y - 2.5).abs() < 1e-12, "y {}", mid.y);
+    }
+
+    #[test]
+    fn vertical_line_derivative_is_direction() {
+        let line = Line::new(Vector::new(3.0, 0.0), Vector::new(3.0, 5.0));
+        assert_eq!(line.derivative(0.0), Vector::new(0.0, 5.0));
     }
 
     #[test]
